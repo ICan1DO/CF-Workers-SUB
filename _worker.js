@@ -126,13 +126,12 @@ export default {
 			else if (url.searchParams.has('singbox')) 追加UA = 'singbox';
 			else if (url.searchParams.has('surge')) 追加UA = 'surge';
 			else if (url.searchParams.has('quanx')) 追加UA = 'Quantumult%20X';
-			else if (订阅格式 === 'loon') 追加UA = 'Loon';
 
 			const 订阅链接数组 = [...new Set(urls)].filter(item => item?.trim?.()); // 去重
 			if (订阅链接数组.length > 0) {
-				const 请求订阅响应内容 = await getSUB(订阅链接数组, request, 追加UA, userAgentHeader, 订阅格式 === 'honk');
+				const 请求订阅响应内容 = await getSUB(订阅链接数组, request, 追加UA, userAgentHeader, ['loon', 'honk'].includes(订阅格式));
 				req_data += 请求订阅响应内容[0].join('\n');
-				订阅转换URL += "|" + 请求订阅响应内容[1];
+				if (请求订阅响应内容[1]) 订阅转换URL += "|" + 请求订阅响应内容[1];
 				if (['base64', 'honk'].includes(订阅格式) && !isInternalRequest && 请求订阅响应内容[1].includes('://')) {
 					subConverterUrl = `${subProtocol}://${subConverter}/sub?target=mixed&url=${encodeURIComponent(请求订阅响应内容[1])}&insert=false&config=${encodeURIComponent(subConfig)}&emoji=true&list=false&tfo=false&scv=true&fdn=false&sort=false&new_name=true`;
 					try {
@@ -469,8 +468,7 @@ function honkDownload(download) {
 	return result;
 }
 
-// Honk deserializes extra strictly, including nested fields and null values.
-function normalizeHonkExtra(value, mode, security) {
+function parseXhttpExtra(value) {
 	try {
 		for (let depth = 0; depth < 3 && typeof value === 'string'; depth++) {
 			const text = value.trim();
@@ -481,6 +479,32 @@ function normalizeHonkExtra(value, mode, security) {
 		return;
 	}
 	if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+	return value;
+}
+
+// Honk 自行填充 Referer。自定义 queryInHeader 只能用固定请求头表达。
+function honkPaddingHeader(value, extra, endpoint) {
+	if (value.xPaddingObfsMode !== true || (value.xPaddingPlacement || 'queryInHeader') !== 'queryInHeader') return;
+	const name = String(value.xPaddingHeader || 'X-Padding').toLowerCase();
+	const key = value.xPaddingKey || 'x_padding';
+	if (!/^[a-z0-9_-]+$/.test(name) || !/^[a-zA-Z0-9_.~-]+$/.test(key)) return;
+	if (/^(host|content-type|content-length|referer|connection|transfer-encoding|keep-alive|proxy-connection|upgrade|te|trailer|authorization|cookie|user-agent)$/.test(name)) return;
+	const host = endpoint.host || extra.host || endpoint.sni || endpoint.server;
+	if (!host || !/^[a-zA-Z0-9.:[\]_-]+$/.test(host)) return;
+	const path = (endpoint.path || extra.path || '/').split('?')[0];
+	const prefix = '/' + path.replace(/^\/+|\/+$/g, '');
+	const base = encodeURI(prefix === '/' ? '/' : prefix + '/');
+	const [min, max = min] = String(extra.xPaddingBytes ?? '100-1000').split('-').map(Number);
+	const length = Math.min(max, Math.max(min, 256));
+	// X 和 Z 的 HPACK Huffman 编码均为 8 位。保持内容稳定以免刷新时节点 ID 改变。
+	const pattern = value.xPaddingMethod === 'tokenish' ? 'XZZXZXXZ' : 'X';
+	const padding = pattern.repeat(Math.ceil(length / pattern.length)).slice(0, length);
+	return [name, 'https://' + host + base + '?' + key + '=' + padding];
+}
+
+function normalizeHonkExtra(raw, mode, security, endpoint) {
+	const value = parseXhttpExtra(raw);
+	if (!value) return;
 	const extra = {};
 	for (const key of ['host', 'path']) {
 		if (typeof value[key] === 'string') extra[key] = value[key];
@@ -495,11 +519,15 @@ function normalizeHonkExtra(value, mode, security) {
 		if (/^(host|content-type|content-length|referer|connection|transfer-encoding|keep-alive|proxy-connection|upgrade|te|trailer)$/.test(key)) continue;
 		if (/^[a-z0-9!#$%&'*+.^_|~-]+$/.test(key)) headers.set(key, content);
 	}
-	if (headers.size) extra.headers = Object.fromEntries(headers);
 	for (const [key, min, max] of [['xPaddingBytes', 1, 8192], ['scMaxEachPostBytes', 1, 16777216], ['scMinPostsIntervalMs', 0, 60000]]) {
 		const range = honkRange(value[key], min, max);
 		if (range !== undefined) extra[key] = range;
 	}
+	if (security === 'tls') {
+		const padding = honkPaddingHeader(value, extra, endpoint);
+		if (padding && !headers.has(padding[0])) headers.set(...padding);
+	}
+	if (headers.size) extra.headers = Object.fromEntries(headers);
 	if ([true, false, 'true', 'false'].includes(value.noGRPCHeader)) extra.noGRPCHeader = String(value.noGRPCHeader) === 'true';
 	if ((mode ?? extra.mode) !== 'stream-one' && security !== 'reality') {
 		const download = honkDownload(value.downloadSettings);
@@ -522,7 +550,7 @@ function normalizeHonkLink(link) {
 		if (!xhttp.test(config?.net)) return link;
 		config.net = 'xhttp';
 		if (config.alpn != null) config.alpn = 'h2';
-		config.extra = normalizeHonkExtra(config.extra, config.mode ?? config.type, config.tls);
+		config.extra = normalizeHonkExtra(config.extra, config.mode ?? config.type, config.tls, { ...config, server: config.add });
 		const bytes = new TextEncoder().encode(JSON.stringify(config));
 		const encoded = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''));
 		return 'vmess://' + encoded + link.slice(8 + payload.length);
@@ -534,6 +562,9 @@ function normalizeHonkLink(link) {
 	} catch {
 		return link;
 	}
+	// 静态 ECH 的字面加号属于 Base64，URLSearchParams 会将其当作空格。
+	url.search = url.search.replace(/([?&](?:ech|echconfig|ech_config)=)([^&]*)/g,
+		(_, prefix, value) => prefix + value.replace(/\+/g, '%2B'));
 	const params = url.searchParams;
 	// Honk accepts DNS discovery or a static ECHConfigList, not a resolver URL.
 	if (/^(?:[^\s+]+[+ ])?https?:\/\//i.test(params.get('ech') || '')) params.set('ech', '1');
@@ -550,7 +581,9 @@ function normalizeHonkLink(link) {
 	const extras = params.getAll('extra');
 	params.delete('extra');
 	for (const raw of extras) {
-		const extra = normalizeHonkExtra(raw, params.get('mode'), params.get('security'));
+		const extra = normalizeHonkExtra(raw, params.get('mode'), params.get('security'), {
+			host: params.get('host'), path: params.get('path'), sni: params.get('sni'), server: url.hostname,
+		});
 		if (extra) params.append('extra', JSON.stringify(extra));
 	}
 	for (const key of ['service_name', 'obfs', 'seed', 'quicKey', 'authority']) {
@@ -600,31 +633,25 @@ function toLoonStreamNode(link) {
 		protocol === 'vmess' ? parameters.get('net') : parameters.get('type')
 	) || parameters.get('network') || parameters.get('net') || 'tcp';
 	if (!['vless', 'vmess', 'trojan'].includes(protocol)) return null;
-	const ws = protocol === 'vless' && transport.toLowerCase() === 'ws';
+	const ws = transport.toLowerCase() === 'ws';
 	if (!ws && !['xhttp', 'splithttp'].includes(transport.toLowerCase())) return null;
 	if (!server || !Number.isInteger(port) || port < 1 || port > 65535 || !credential) return null;
 
-	if (ws && parameters.get('encryption') && parameters.get('encryption') !== 'none') return null;
-	if (protocol === 'vmess' && vmessConfig.extra) {
-		extras = typeof vmessConfig.extra === 'string'
-			? JSON.parse(vmessConfig.extra)
-			: vmessConfig.extra;
-	} else if (!ws && protocol !== 'vmess' && parameters.get('extra')) {
-		extras = JSON.parse(parameters.get('extra'));
-	}
+	if (ws && protocol === 'vless' && parameters.get('encryption') && parameters.get('encryption') !== 'none') return null;
+	if (!ws) extras = parseXhttpExtra(vmessConfig?.extra ?? parameters.get('extra')) || {};
 
 	const headers = extras.headers && typeof extras.headers === 'object'
 		? extras.headers
 		: {};
 	const modes = ['auto', 'packet-up', 'stream-up', 'stream-one'];
 	const vmessMode = vmessConfig?.type;
-	const mode = extras.mode || parameters.get('mode') || (modes.includes(vmessMode) ? vmessMode : 'auto');
+	const mode = ws ? 'auto' : parameters.get('mode') || extras.mode || (modes.includes(vmessMode) ? vmessMode : 'auto');
 	if (!modes.includes(mode) || /[\s,]/.test(server)) return null;
 	if (protocol === 'vmess' && Number(vmessConfig.aid || 0) !== 0) return null;
-	const path = extras.path || parameters.get('path') || '/';
+	const path = parameters.get('path') || extras.path || '/';
 	const hostHeader = Object.entries(headers)
 		.find(([key]) => key.toLowerCase() === 'host')?.[1];
-	const host = extras.host || parameters.get('host') || hostHeader;
+	const host = parameters.get('host') || extras.host || hostHeader;
 	const security = (
 		parameters.get('security') || parameters.get('tls') || 'none'
 	).toLowerCase();
@@ -641,7 +668,7 @@ function toLoonStreamNode(link) {
 	}
 	options.push('over-tls=' + tls);
 
-	const sni = parameters.get('sni') || parameters.get('servername');
+	const sni = parameters.get('sni') || parameters.get('servername') || parameters.get('peer');
 	if (sni) options.push('sni=' + formatLoonNodeValue(sni));
 	const tlsProfile = parameters.get('fp');
 	const supportedTlsProfiles = [
@@ -805,7 +832,7 @@ function formatLoonNodeValue(value, forceQuote = false) {
 	const text = String(value);
 	if (/[\r\n]/.test(text)) throw new Error('XHTTP option contains a newline');
 	const escaped = text.replace(/["\\]/g, '\\$&');
-	return forceQuote || !text || /[,\s]/.test(text)
+	return forceQuote || !text || /[,=\s]/.test(text)
 		? '"' + escaped + '"'
 		: escaped;
 }
@@ -903,105 +930,48 @@ async function proxyURL(proxyURL, url) {
 	return newResponse;
 }
 
-async function getSUB(api, request, 追加UA, userAgentHeader, isHonk) {
-	if (!api || api.length === 0) {
-		return [];
-	} else api = [...new Set(api)]; // 去重
-	let newapi = "";
-	let 订阅转换URLs = "";
-	let 异常订阅 = "";
-	const controller = new AbortController(); // 创建一个AbortController实例，用于取消请求
-	const timeout = setTimeout(() => {
-		controller.abort(); // 2秒后取消所有请求
-	}, 2000);
-
-	try {
-		// 使用Promise.allSettled等待所有API请求完成，无论成功或失败
-		const responses = await Promise.allSettled(api.map(apiUrl => getUrl(request, apiUrl, 追加UA, userAgentHeader).then(response => response.ok ? response.text() : Promise.reject(response))));
-
-		// 遍历所有响应
-		const modifiedResponses = responses.map((response, index) => {
-			// 检查是否请求成功
-			if (response.status === 'rejected') {
-				const reason = response.reason;
-				if (reason && reason.name === 'AbortError') {
-					return {
-						status: '超时',
-						value: null,
-						apiUrl: api[index] // 将原始的apiUrl添加到返回对象中
-					};
-				}
-				console.error(`请求失败: ${api[index]}, 错误信息: ${reason.status} ${reason.statusText}`);
-				return {
-					status: '请求失败',
-					value: null,
-					apiUrl: api[index] // 将原始的apiUrl添加到返回对象中
-				};
-			}
-			return {
-				status: response.status,
-				value: response.value,
-				apiUrl: api[index] // 将原始的apiUrl添加到返回对象中
-			};
-		});
-
-		for (const response of modifiedResponses) {
-			// 检查响应状态是否为'fulfilled'
-			if (response.status === 'fulfilled') {
-				const content = await response.value || 'null'; // 获取响应的内容
-				if (content.includes('proxies:')) {
-					//console.log('Clash订阅: ' + response.apiUrl);
-					订阅转换URLs += "|" + response.apiUrl; // Clash 配置
-				} else if (content.includes('outbounds"') && content.includes('inbounds"')) {
-					//console.log('Singbox订阅: ' + response.apiUrl);
-					订阅转换URLs += "|" + response.apiUrl; // Singbox 配置
-				} else if (content.includes('://')) {
-					//console.log('明文订阅: ' + response.apiUrl);
-					newapi += content + '\n'; // 追加内容
-				} else if (isValidBase64(content)) {
-					//console.log('Base64订阅: ' + response.apiUrl);
-					newapi += base64Decode(content) + '\n'; // 解码并追加内容
-				} else {
-					const 异常订阅LINK = `trojan://CMLiussss@127.0.0.1:8888?security=tls&allowInsecure=1&type=tcp&headerType=none#%E5%BC%82%E5%B8%B8%E8%AE%A2%E9%98%85%20${response.apiUrl.split('://')[1].split('/')[0]}`;
-					console.log('异常订阅: ' + 异常订阅LINK);
-					异常订阅 += `${异常订阅LINK}\n`;
-				}
-			}
+async function getSUB(api, request, 追加UA, userAgentHeader, rawLinks) {
+	const headers = rawLinks ? new Headers() : new Headers(request.headers);
+	headers.set('User-Agent', rawLinks ? 'v2rayN/6.45' :
+		'v2rayN/6.45 cmliu/CF-Workers-SUB ' + 追加UA + '(' + userAgentHeader + ')');
+	const responses = await Promise.allSettled(api.map(url => fetchSubscription(url, headers)));
+	const links = [];
+	const convert = [];
+	for (const [index, response] of responses.entries()) {
+		if (response.status === 'rejected') {
+			console.warn('上游订阅读取失败', index + 1);
+			continue;
 		}
-	} catch (error) {
-		console.error(error); // 捕获并输出错误信息
-	} finally {
-		clearTimeout(timeout); // 清除定时器
+		const content = response.value.trim();
+		if (content.includes('proxies:') || (content.includes('outbounds"') && content.includes('inbounds"'))) {
+			convert.push(api[index]);
+		} else if (content.includes('://')) {
+			links.push(content);
+		} else if (isValidBase64(content)) {
+			links.push(base64Decode(content));
+		} else if (!rawLinks) {
+			links.push('trojan://CMLiussss@127.0.0.1:8888?security=tls&allowInsecure=1&type=tcp&headerType=none#%E5%BC%82%E5%B8%B8%E8%AE%A2%E9%98%85%20' + new URL(api[index]).host);
+		}
 	}
-
-	const 订阅内容 = await ADD(isHonk ? newapi : newapi + 异常订阅);
-	// 返回处理后的结果
-	return [订阅内容, 订阅转换URLs];
+	return [await ADD(links.join('\n')), convert.join('|')];
 }
 
-async function getUrl(request, targetUrl, 追加UA, userAgentHeader) {
-	// 设置自定义 User-Agent
-	const newHeaders = new Headers(request.headers);
-	newHeaders.set("User-Agent", `${atob('djJyYXlOLzYuNDU=')} cmliu/CF-Workers-SUB ${追加UA}(${userAgentHeader})`);
-
-	// 构建新的请求对象
-	const modifiedRequest = new Request(targetUrl, {
-		method: request.method,
-		headers: newHeaders,
-		body: request.method === "GET" ? null : request.body,
-		redirect: "follow",
-		cf: {
-			// 忽略SSL证书验证
-			insecureSkipVerify: true,
-			// 允许自签名证书
-			allowUntrusted: true,
-			// 禁用证书验证
-			validateCertificate: false
+async function fetchSubscription(url, headers) {
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), 10000);
+		try {
+			const response = await fetch(new Request(url, { headers, signal: controller.signal }));
+			if (response.ok) return await response.text();
+			await response.body?.cancel();
+			if (response.status < 500 && response.status !== 408) break;
+		} catch (error) {
+			if (attempt === 1) throw error;
+		} finally {
+			clearTimeout(timer);
 		}
-	});
-
-	// 发送请求并返回响应
-	return fetch(modifiedRequest);
+	}
+	throw new Error('Subscription unavailable');
 }
 
 function isValidBase64(str) {
