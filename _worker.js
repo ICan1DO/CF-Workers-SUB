@@ -12,11 +12,10 @@ let total = 99;//TB
 let timestamp = 4102329600000;//2099-12-31
 
 //节点链接 + 订阅链接
-let MainData = `
+const MainData = `
 https://cfxr.eu.org/getSub
 `;
 
-let urls = [];
 let subConverter = "SUBAPI.cmliussss.net"; //在线订阅转换后端，目前使用CM的订阅转换功能。支持自建psub 可自行搭建https://github.com/bulianglin/psub
 let subConfig = "https://raw.githubusercontent.com/cmliu/ACL4SSR/main/Clash/config/ACL4SSR_Online_MultiCountry.ini"; //订阅配置文件
 let subProtocol = 'https';
@@ -66,19 +65,21 @@ export default {
 				},
 			});
 		} else {
+			let configuredLinks = MainData;
+			let urls = [];
 			if (env.KV) {
 				await 迁移地址列表(env, 'LINK.txt');
 				if (userAgent.includes('mozilla') && !url.search) {
 					await sendMessage(`#编辑订阅 ${FileName}`, request.headers.get('CF-Connecting-IP'), `UA: ${userAgentHeader}</tg-spoiler>\n域名: ${url.hostname}\n<tg-spoiler>入口: ${url.pathname + url.search}</tg-spoiler>`);
 					return await KV(request, env, 'LINK.txt', 访客订阅);
 				} else {
-					MainData = await env.KV.get('LINK.txt') || MainData;
+					configuredLinks = await env.KV.get('LINK.txt') || MainData;
 				}
 			} else {
-				MainData = env.LINK || MainData;
+				configuredLinks = env.LINK || MainData;
 				if (env.LINKSUB) urls = await ADD(env.LINKSUB);
 			}
-			let 重新汇总所有链接 = await ADD(MainData + '\n' + urls.join('\n'));
+			let 重新汇总所有链接 = await ADD(configuredLinks + '\n' + urls.join('\n'));
 			let 自建节点 = "";
 			let 订阅链接 = "";
 			for (let x of 重新汇总所有链接) {
@@ -88,10 +89,10 @@ export default {
 					自建节点 += x + '\n';
 				}
 			}
-			MainData = 自建节点;
 			urls = await ADD(订阅链接);
 			await sendMessage(`#获取订阅 ${FileName}`, request.headers.get('CF-Connecting-IP'), `UA: ${userAgentHeader}</tg-spoiler>\n域名: ${url.hostname}\n<tg-spoiler>入口: ${url.pathname + url.search}</tg-spoiler>`);
 			const isSubConverterRequest = request.headers.get('subconverter-request') || request.headers.get('subconverter-version') || userAgent.includes('subconverter');
+			const isInternalRequest = isSubConverterRequest || token === fakeToken;
 			let 订阅格式 = 'base64';
 			if (!(userAgent.includes('null') || isSubConverterRequest || userAgent.includes('nekobox') || userAgent.includes(('CF-Workers-SUB').toLowerCase()))) {
 				if (userAgent.includes('sing-box') || userAgent.includes('singbox') || url.searchParams.has('sb') || url.searchParams.has('singbox')) {
@@ -100,17 +101,24 @@ export default {
 					订阅格式 = 'surge';
 				} else if (userAgent.includes('quantumult') || url.searchParams.has('quanx')) {
 					订阅格式 = 'quanx';
-				} else if (userAgent.includes('loon') || url.searchParams.has('loon')) {
+				} else if (userAgent.includes('loon')) {
 					订阅格式 = 'loon';
 				} else if (userAgent.includes('clash') || userAgent.includes('meta') || userAgent.includes('mihomo') || url.searchParams.has('clash')) {
 					订阅格式 = 'clash';
+				}
+			}
+			if (!isInternalRequest) {
+				if (url.searchParams.has('honk') || (订阅格式 === 'base64' && /^honk(?:\/|$)/.test(userAgent))) {
+					订阅格式 = 'honk';
+				} else if (url.searchParams.has('loon')) {
+					订阅格式 = 'loon';
 				}
 			}
 
 			let subConverterUrl;
 			let 订阅转换URL = `${url.origin}/${await MD5MD5(fakeToken)}?token=${fakeToken}`;
 			//console.log(订阅转换URL);
-			let req_data = MainData;
+			let req_data = 自建节点;
 
 			let 追加UA = 'v2rayn';
 			if (url.searchParams.has('b64') || url.searchParams.has('base64')) 订阅格式 = 'base64';
@@ -118,21 +126,20 @@ export default {
 			else if (url.searchParams.has('singbox')) 追加UA = 'singbox';
 			else if (url.searchParams.has('surge')) 追加UA = 'surge';
 			else if (url.searchParams.has('quanx')) 追加UA = 'Quantumult%20X';
-			else if (url.searchParams.has('loon')) 追加UA = 'Loon';
+			else if (订阅格式 === 'loon') 追加UA = 'Loon';
 
 			const 订阅链接数组 = [...new Set(urls)].filter(item => item?.trim?.()); // 去重
 			if (订阅链接数组.length > 0) {
 				const 请求订阅响应内容 = await getSUB(订阅链接数组, request, 追加UA, userAgentHeader);
-				console.log(请求订阅响应内容);
 				req_data += 请求订阅响应内容[0].join('\n');
 				订阅转换URL += "|" + 请求订阅响应内容[1];
-				if (订阅格式 == 'base64' && !isSubConverterRequest && 请求订阅响应内容[1].includes('://')) {
+				if (['base64', 'honk'].includes(订阅格式) && !isInternalRequest && 请求订阅响应内容[1].includes('://')) {
 					subConverterUrl = `${subProtocol}://${subConverter}/sub?target=mixed&url=${encodeURIComponent(请求订阅响应内容[1])}&insert=false&config=${encodeURIComponent(subConfig)}&emoji=true&list=false&tfo=false&scv=true&fdn=false&sort=false&new_name=true`;
 					try {
 						const subConverterResponse = await fetch(subConverterUrl, { headers: { 'User-Agent': 'v2rayN/CF-Workers-SUB  (https://github.com/cmliu/CF-Workers-SUB)' } });
 						if (subConverterResponse.ok) {
 							const subConverterContent = await subConverterResponse.text();
-							req_data += '\n' + atob(subConverterContent);
+							req_data += '\n' + base64Decode(subConverterContent);
 						}
 					} catch (error) {
 						console.log('订阅转换请回base64失败，检查订阅转换后端是否正常运行');
@@ -151,6 +158,13 @@ export default {
 			//去重
 			const uniqueLines = new Set(text.split('\n'));
 			const result = [...uniqueLines].join('\n');
+			if (订阅格式 === 'honk') {
+				const nodes = [...new Set(result.split(/\r?\n/).map(line => line.trim().replace(/^\uFEFF/, '')).filter(line => /^[a-z][a-z0-9+.-]*:\/\//i.test(line)))];
+				return new Response(nodes.join('\n'), {
+					status: nodes.length ? 200 : 502,
+					headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Profile-Update-Interval': String(SUBUpdateTime), 'Cache-Control': 'private, no-store' },
+				});
+			}
 			//console.log(result);
 
 			let base64Data;
@@ -204,14 +218,16 @@ export default {
 			//console.log(订阅转换URL);
 			try {
 				const subConverterResponse = await fetch(subConverterUrl, { headers: { 'User-Agent': userAgentHeader } });//订阅转换
-				if (!subConverterResponse.ok) return new Response(base64Data, { headers: responseHeaders });
+				if (!subConverterResponse.ok) throw new Error('Subscription conversion failed');
 				let subConverterContent = await subConverterResponse.text();
 				if (订阅格式 == 'clash') subConverterContent = await clashFix(subConverterContent);
+				if (订阅格式 === 'loon') subConverterContent = mergeLoonNodes(result, subConverterContent, base64Data);
 				// 只有非浏览器订阅才会返回SUBNAME
 				if (!userAgent.includes('mozilla')) responseHeaders["Content-Disposition"] = `attachment; filename*=utf-8''${encodeURIComponent(FileName)}`;
 				return new Response(subConverterContent, { headers: responseHeaders });
 			} catch (error) {
-				return new Response(base64Data, { headers: responseHeaders });
+				const fallback = 订阅格式 === 'loon' ? mergeLoonNodes(result, '', base64Data) : base64Data;
+				return new Response(fallback, { headers: responseHeaders });
 			}
 		}
 	}
@@ -282,9 +298,341 @@ async function sendMessage(type, ip, add_data = "") {
 }
 
 function base64Decode(str) {
-	const bytes = new Uint8Array(atob(str).split('').map(c => c.charCodeAt(0)));
+	const normalized = str.replace(/\s/g, '').replace(/-/g, '+').replace(/_/g, '/');
+	const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+	const bytes = new Uint8Array(atob(padded).split('').map(c => c.charCodeAt(0)));
 	const decoder = new TextDecoder('utf-8');
 	return decoder.decode(bytes);
+}
+
+function loonNodeKey(line) {
+	const match = line.match(/^[^=]+=\s*(vless|vmess|trojan)\s*,(.*)$/i);
+	if (!match) return null;
+	const protocol = match[1].toLowerCase();
+	// 引号内的逗号属于路径、密码或请求头。
+	const fields = match[2].match(/(?:"(?:\\.|[^"\\])*"|[^,"])+/g)?.map(field => field.trim());
+	if (!fields) return null;
+	const credentialIndex = protocol === 'vmess' ? 3 : 2;
+	const options = new Map();
+	for (const field of fields.slice(credentialIndex + 1)) {
+		const index = field.indexOf('=');
+		if (index < 0) continue;
+		options.set(field.slice(0, index).trim().toLowerCase(), field.slice(index + 1).trim().replace(/^"(.*)"$/, '$1'));
+	}
+	if (options.get('transport')?.toLowerCase() !== 'xhttp') return null;
+	return JSON.stringify([protocol, fields[0], fields[1], fields[credentialIndex].replace(/^"(.*)"$/, '$1'),
+		options.get('path') || '/', options.get('host'), options.get('sni'), options.get('xhttp-mode') || 'auto']);
+}
+
+function mergeLoonNodes(content, converted, base64Data) {
+	const lines = converted.split(/\r?\n/);
+	const section = /^\s*\[[^\]]+\]/;
+	const proxy = lines.findIndex(line => /^\s*\[proxy\]/i.test(line));
+	const hasSections = lines.some(line => section.test(line));
+	const local = !hasSections && !lines.some(line => /^[^#;=]+\s*=\s*[\w-]+\s*,|^[\w+.-]+:\/\//.test(line));
+	const existing = new Set();
+	const names = new Set();
+	let insert = proxy + 1;
+	if (!hasSections || proxy >= 0) {
+		while (insert < lines.length && !section.test(lines[insert])) {
+			const line = lines[insert++];
+			const key = loonNodeKey(line);
+			if (key) existing.add(key);
+			names.add(line.split('=', 1)[0].trim());
+		}
+	}
+	const additions = [];
+	const otherLinks = [];
+	for (const link of new Set(content.split(/\r?\n/).map(line => line.trim()))) {
+		if (!/^[\w+.-]+:\/\//.test(link)) continue;
+		let node;
+		try {
+			if (/^(vless|vmess|trojan):\/\//i.test(link)) node = toLoonXhttpNode(link);
+		} catch {
+			// 单条链接解析失败时保留其余节点。
+		}
+		if (!node) {
+			otherLinks.push(link);
+			continue;
+		}
+		const key = loonNodeKey(node);
+		if (existing.has(key)) continue;
+		existing.add(key);
+		const label = node.split('=', 1)[0];
+		let name = label;
+		let suffix = 2;
+		while (names.has(name)) name = label + ' ' + suffix++;
+		names.add(name);
+		additions.push(name + node.slice(label.length));
+	}
+	if (local) return additions.length ? ['[Proxy]', ...additions, ...otherLinks].join('\n') : base64Data;
+	if (!additions.length) return converted;
+	if (hasSections && proxy < 0) lines.push('[Proxy]', ...additions);
+	else lines.splice(insert, 0, ...additions);
+	return lines.join(converted.includes('\r\n') ? '\r\n' : '\n');
+}
+
+function toLoonXhttpNode(link) {
+	let protocol;
+	let server;
+	let port;
+	let credential;
+	let name;
+	let parameters;
+	let extras = {};
+	let vmessConfig;
+
+	if (link.toLowerCase().startsWith('vmess://')) {
+		const payload = link.slice('vmess://'.length).split(/[?#]/, 1)[0];
+		vmessConfig = JSON.parse(base64Decode(payload));
+		protocol = 'vmess';
+		server = vmessConfig.add;
+		port = Number(vmessConfig.port);
+		credential = vmessConfig.id;
+		name = vmessConfig.ps;
+		parameters = new URLSearchParams(
+			Object.entries(vmessConfig).map(([key, value]) => [key, String(value)]),
+		);
+	} else {
+		const url = new URL(link);
+		protocol = url.protocol.slice(0, -1).toLowerCase();
+		server = url.hostname;
+		port = Number(url.port || 443);
+		credential = decodeURIComponent(
+			protocol === 'trojan' ? url.password || url.username : url.username,
+		);
+		try {
+			name = decodeURIComponent(url.hash.slice(1));
+		} catch {
+			name = url.hash.slice(1);
+		}
+		parameters = url.searchParams;
+	}
+
+	const transport = (
+		protocol === 'vmess' ? parameters.get('net') : parameters.get('type')
+	) || parameters.get('network') || parameters.get('net') || 'tcp';
+	if (!['vless', 'vmess', 'trojan'].includes(protocol)) return null;
+	if (!['xhttp', 'splithttp'].includes(transport.toLowerCase())) return null;
+	if (!server || !Number.isInteger(port) || port < 1 || port > 65535 || !credential) return null;
+
+	if (protocol === 'vmess' && vmessConfig.extra) {
+		extras = typeof vmessConfig.extra === 'string'
+			? JSON.parse(vmessConfig.extra)
+			: vmessConfig.extra;
+	} else if (protocol !== 'vmess' && parameters.get('extra')) {
+		extras = JSON.parse(parameters.get('extra'));
+	}
+
+	const headers = extras.headers && typeof extras.headers === 'object'
+		? extras.headers
+		: {};
+	const modes = ['auto', 'packet-up', 'stream-up', 'stream-one'];
+	const vmessMode = vmessConfig?.type;
+	const mode = extras.mode || parameters.get('mode') || (modes.includes(vmessMode) ? vmessMode : 'auto');
+	if (!modes.includes(mode) || /[\s,]/.test(server)) return null;
+	if (protocol === 'vmess' && Number(vmessConfig.aid || 0) !== 0) return null;
+	const path = extras.path || parameters.get('path') || '/';
+	const hostHeader = Object.entries(headers)
+		.find(([key]) => key.toLowerCase() === 'host')?.[1];
+	const host = extras.host || parameters.get('host') || hostHeader;
+	const security = (
+		parameters.get('security') || parameters.get('tls') || 'none'
+	).toLowerCase();
+	const tls = protocol === 'trojan' || ['tls', 'reality'].includes(security);
+	const options = ['transport=xhttp', 'path=' + formatLoonNodeValue(path)];
+	if (host) options.push('host=' + formatLoonNodeValue(host));
+
+	const alpn = (parameters.get('alpn') || '')
+		.split(',')
+		.map(value => value.trim())
+		.filter(Boolean);
+	if (alpn.length) {
+		options.push('alpn=' + formatLoonNodeValue(alpn.join(','), true));
+	}
+	options.push('over-tls=' + tls);
+
+	const sni = parameters.get('sni') || parameters.get('servername');
+	if (sni) options.push('sni=' + formatLoonNodeValue(sni));
+	const tlsProfile = parameters.get('fp');
+	const supportedTlsProfiles = [
+		'global', 'default', 'safari-ios18', 'safari-ios-26', 'chrome', 'chrome147',
+	];
+	if (supportedTlsProfiles.includes(tlsProfile)) {
+		options.push('tls-profile=' + tlsProfile);
+	}
+	if (
+		parameters.get('allowInsecure') === '1' ||
+		parameters.get('insecure') === '1'
+	) {
+		options.push('skip-cert-verify=true');
+	}
+	options.push('xhttp-mode=' + formatLoonNodeValue(mode));
+
+	const optionMap = [
+		['uplinkHTTPMethod', 'uplink-method'],
+		['scMinPostsIntervalMs', 'min-post-interval-ms'],
+		['scMaxEachPostBytes', 'max-post-bytes'],
+		['noGRPCHeader', 'no-grpc-header'],
+		['uplinkDataPlacement', 'uplink-data-placement'],
+		['uplinkDataKey', 'uplink-data-key'],
+		['uplinkChunkSize', 'uplink-chunk-size'],
+		['xPaddingBytes', 'padding-bytes'],
+		['xPaddingObfsMode', 'padding-obfs-mode'],
+		['xPaddingPlacement', 'padding-placement'],
+		['xPaddingKey', 'padding-key'],
+		['xPaddingHeader', 'padding-header'],
+		['xPaddingMethod', 'padding-method'],
+		['sessionPlacement', 'session-id-placement'],
+		['sessionKey', 'session-id-key'],
+		['sessionTable', 'session-id-table'],
+		['sessionLength', 'session-id-length'],
+		['seqPlacement', 'seq-placement'],
+		['seqKey', 'seq-key'],
+	];
+	const rangeOptions = new Set([
+		'scMinPostsIntervalMs', 'scMaxEachPostBytes', 'xPaddingBytes', 'sessionLength',
+	]);
+	for (const [source, target] of optionMap) {
+		if (extras[source] == null) continue;
+		options.push(
+			'xhttp-' + target + '=' +
+			formatLoonXhttpValue(extras[source], rangeOptions.has(source)),
+		);
+	}
+
+	const xmux = extras.xmux;
+	if (xmux && typeof xmux === 'object') {
+		const xmuxFields = [
+			['maxConcurrency', 'xmux-max-concurrency'],
+			['maxConnections', 'xmux-max-connections'],
+			['cMaxReuseTimes', 'xmux-max-reuse-times'],
+			['hMaxRequestTimes', 'xmux-http-max-requests'],
+			['hMaxReusableSecs', 'xmux-http-max-reusable-secs'],
+			['hKeepAlivePeriod', 'xmux-http-keepalive-secs'],
+		];
+		for (const [source, target] of xmuxFields) {
+			if (xmux[source] == null) continue;
+			options.push(
+				'xhttp-' + target + '=' + formatLoonXhttpValue(xmux[source], true),
+			);
+		}
+	}
+
+	for (const [header, value] of Object.entries(headers)) {
+		if (header.toLowerCase() === 'host' || value == null) continue;
+		options.push(
+			'xhttp-header=' + formatLoonNodeValue(header + ': ' + value, true),
+		);
+	}
+
+	const download = extras.downloadSettings;
+	if (download && typeof download === 'object') {
+		const downloadPort = Number(download.port);
+		if (
+			!download.address || !Number.isInteger(downloadPort) ||
+			downloadPort < 1 || downloadPort > 65535 ||
+			download.network !== 'xhttp' || download.security !== 'tls'
+		) {
+			throw new Error('Unsupported XHTTP download settings');
+		}
+
+		const downloadXhttp = download.xhttpSettings || {};
+		const downloadTls = download.tlsSettings || {};
+		const downloadHeaders = downloadXhttp.headers &&
+			typeof downloadXhttp.headers === 'object'
+			? downloadXhttp.headers
+			: {};
+		const downloadHost = downloadXhttp.host || Object.entries(downloadHeaders)
+			.find(([key]) => key.toLowerCase() === 'host')?.[1];
+
+		options.push('xhttp-download-server=' + formatLoonNodeValue(download.address));
+		options.push('xhttp-download-port=' + downloadPort);
+		options.push('xhttp-download-over-tls=true');
+		options.push('xhttp-download-path=' + formatLoonNodeValue(downloadXhttp.path || '/'));
+		if (downloadHost) {
+			options.push('xhttp-download-host=' + formatLoonNodeValue(downloadHost));
+		}
+		if (downloadTls.serverName) {
+			options.push('xhttp-download-sni=' + formatLoonNodeValue(downloadTls.serverName));
+		}
+		const downloadAlpn = download.alpn || downloadTls.alpn;
+		if (Array.isArray(downloadAlpn) && downloadAlpn.length) {
+			options.push(
+				'xhttp-download-alpn=' + formatLoonNodeValue(downloadAlpn.join(','), true),
+			);
+		}
+		if (downloadTls.allowInsecure === true) {
+			options.push('xhttp-download-skip-cert-verify=true');
+		}
+		if (downloadTls.fingerprint) {
+			options.push(
+				'xhttp-download-tls-profile=' + formatLoonNodeValue(downloadTls.fingerprint),
+			);
+		}
+		for (const [header, value] of Object.entries(downloadHeaders)) {
+			if (header.toLowerCase() === 'host' || value == null) continue;
+			options.push(
+				'xhttp-download-header=' +
+				formatLoonNodeValue(header + ': ' + value, true),
+			);
+		}
+	}
+
+	if (security === 'reality') {
+		if (parameters.get('pbk')) {
+			options.push(
+				'public-key=' + formatLoonNodeValue(parameters.get('pbk'), true),
+			);
+		}
+		if (parameters.get('sid')) {
+			options.push('short-id=' + formatLoonNodeValue(parameters.get('sid')));
+		}
+	}
+	if (protocol === 'vless' && parameters.get('flow')) {
+		options.push('flow=' + formatLoonNodeValue(parameters.get('flow')));
+	}
+	if (parameters.get('udp') === '1' || parameters.get('udp') === 'true') {
+		options.push('udp=true');
+	}
+
+	const label = (name || 'XHTTP-' + server + '-' + port)
+		.replace(/[=,\r\n]/g, '_');
+	const quotedCredential = formatLoonNodeValue(credential, true);
+	let prefix;
+	if (protocol === 'vless') {
+		prefix = label + '=vless,' + server + ',' + port + ',' + quotedCredential;
+	} else if (protocol === 'trojan') {
+		prefix = label + '=trojan,' + server + ',' + port + ',' + quotedCredential;
+	} else {
+		prefix = label + '=vmess,' + server + ',' + port + ',' +
+			formatLoonNodeValue(parameters.get('scy') || 'auto') + ',' +
+			quotedCredential + ',alterId=0';
+	}
+	return prefix + ',' + options.join(',');
+}
+
+function formatLoonNodeValue(value, forceQuote = false) {
+	const text = String(value);
+	if (/[\r\n]/.test(text)) throw new Error('XHTTP option contains a newline');
+	const escaped = text.replace(/["\\]/g, '\\$&');
+	return forceQuote || !text || /[,\s]/.test(text)
+		? '"' + escaped + '"'
+		: escaped;
+}
+
+function formatLoonXhttpValue(value, isRange = false) {
+	let normalized = value;
+	if (Array.isArray(value)) {
+		normalized = value.join('-');
+	} else if (value && typeof value === 'object') {
+		if (Number.isFinite(value.min) && Number.isFinite(value.max)) {
+			normalized = value.min + '-' + value.max;
+		} else {
+			throw new Error('Unsupported XHTTP option value');
+		}
+	}
+	return formatLoonNodeValue(normalized, typeof normalized === 'string' && !isRange);
 }
 
 async function MD5MD5(text) {
@@ -408,8 +756,6 @@ async function getSUB(api, request, 追加UA, userAgentHeader) {
 			};
 		});
 
-		console.log(modifiedResponses); // 输出修改后的响应数组
-
 		for (const response of modifiedResponses) {
 			// 检查响应状态是否为'fulfilled'
 			if (response.status === 'fulfilled') {
@@ -465,21 +811,19 @@ async function getUrl(request, targetUrl, 追加UA, userAgentHeader) {
 		}
 	});
 
-	// 输出请求的详细信息
-	console.log(`请求URL: ${targetUrl}`);
-	console.log(`请求头: ${JSON.stringify([...newHeaders])}`);
-	console.log(`请求方法: ${request.method}`);
-	console.log(`请求体: ${request.method === "GET" ? null : request.body}`);
-
 	// 发送请求并返回响应
 	return fetch(modifiedRequest);
 }
 
 function isValidBase64(str) {
-	// 先移除所有空白字符(空格、换行、回车等)
 	const cleanStr = str.replace(/\s/g, '');
-	const base64Regex = /^[A-Za-z0-9+/=]+$/;
-	return base64Regex.test(cleanStr);
+	if (!cleanStr || cleanStr.length % 4 === 1 || !/^[A-Za-z0-9+/_=-]+$/.test(cleanStr)) return false;
+	try {
+		base64Decode(cleanStr);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 async function 迁移地址列表(env, txt = 'ADD.txt') {
@@ -610,6 +954,9 @@ async function KV(request, env, txt = 'ADD.txt', guest) {
 					loon订阅地址:<br>
 					<a href="javascript:void(0)" onclick="copyToClipboard('https://${url.hostname}/${mytoken}?loon','qrcode_5')" style="color:blue;text-decoration:underline;cursor:pointer;">https://${url.hostname}/${mytoken}?loon</a><br>
 					<div id="qrcode_5" style="margin: 10px 10px 10px 10px;"></div>
+					Honk订阅地址:<br>
+					<a href="javascript:void(0)" onclick="copyToClipboard('https://${url.hostname}/${mytoken}?honk','qrcode_6')" style="color:blue;text-decoration:underline;cursor:pointer;">https://${url.hostname}/${mytoken}?honk</a><br>
+					<div id="qrcode_6" style="margin: 10px 10px 10px 10px;"></div>
 					&nbsp;&nbsp;<strong><a href="javascript:void(0);" id="noticeToggle" onclick="toggleNotice()">查看访客订阅∨</a></strong><br>
 					<div id="noticeContent" class="notice-content" style="display: none;">
 						---------------------------------------------------------------<br>
@@ -634,6 +981,9 @@ async function KV(request, env, txt = 'ADD.txt', guest) {
 						loon订阅地址:<br>
 						<a href="javascript:void(0)" onclick="copyToClipboard('https://${url.hostname}/sub?token=${guest}&loon','guest_5')" style="color:blue;text-decoration:underline;cursor:pointer;">https://${url.hostname}/sub?token=${guest}&loon</a><br>
 						<div id="guest_5" style="margin: 10px 10px 10px 10px;"></div>
+						Honk订阅地址:<br>
+						<a href="javascript:void(0)" onclick="copyToClipboard('https://${url.hostname}/sub?token=${guest}&honk','guest_6')" style="color:blue;text-decoration:underline;cursor:pointer;">https://${url.hostname}/sub?token=${guest}&honk</a><br>
+						<div id="guest_6" style="margin: 10px 10px 10px 10px;"></div>
 					</div>
 					---------------------------------------------------------------<br>
 					################################################################<br>
