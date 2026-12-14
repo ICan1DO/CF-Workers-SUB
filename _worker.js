@@ -324,9 +324,51 @@ function loonNodeKey(line) {
 		if (index < 0) continue;
 		options.set(field.slice(0, index).trim().toLowerCase(), field.slice(index + 1).trim().replace(/^"(.*)"$/, '$1'));
 	}
-	if (options.get('transport')?.toLowerCase() !== 'xhttp') return null;
-	return JSON.stringify([protocol, fields[0], fields[1], fields[credentialIndex].replace(/^"(.*)"$/, '$1'),
+	const transport = options.get('transport')?.toLowerCase();
+	if (!['xhttp', 'ws'].includes(transport)) return null;
+	return JSON.stringify([protocol, transport, fields[0], fields[1], fields[credentialIndex].replace(/^"(.*)"$/, '$1'),
 		options.get('path') || '/', options.get('host'), options.get('sni'), options.get('xhttp-mode') || 'auto']);
+}
+
+const loonRegions = {
+	HK: '香港', TW: '台湾', JP: '日本', KR: '韩国', SG: '新加坡', US: '美国', DE: '德国',
+	CA: '加拿大', GB: '英国', FR: '法国', NL: '荷兰', IN: '印度', AU: '澳大利亚', RU: '俄罗斯',
+};
+
+function loonRegion(label) {
+	const text = label.replace(/\p{Cf}/gu, '').replace(/臺灣/g, '台湾').replace(/韓國/g, '韩国');
+	for (const [code, region] of Object.entries(loonRegions)) {
+		if (text.includes(region)) return code;
+	}
+	const flag = text.match(/\p{Regional_Indicator}{2}/u)?.[0];
+	if (flag) return Array.from(flag, c => String.fromCharCode(c.codePointAt(0) - 0x1f1e6 + 65)).join('');
+	return text.match(/(?:^|[^a-z])([a-z]{2})(?=[^a-z]|$)/i)?.[1].toUpperCase();
+}
+
+function linkLoonGroups(lines, labels) {
+	const regions = new Map(labels.map(name => [name, loonRegion(name)]));
+	const start = lines.findIndex(line => /^\s*\[Proxy Group\]/i.test(line));
+	if (start < 0) {
+		lines.push('[Proxy Group]', '自动选择 = url-test,' + labels.join(',') + ',url=http://www.gstatic.com/generate_204,interval=600,tolerance=50',
+			'手动选择 = select,自动选择,' + labels.join(','));
+		return;
+	}
+	for (let i = start + 1; i < lines.length && !/^\s*\[/.test(lines[i]); i++) {
+		const match = lines[i].match(/^(\s*([^#;=]+?)\s*=\s*(select|url-test|fallback)\s*)(?:,(.*))?$/i);
+		if (!match) continue;
+		const title = match[2].trim();
+		const region = loonRegion(title);
+		const general = /(?:手动选择|节点选择|自动选择(?:FB)?|自动测速|故障转移)$/.test(title);
+		const candidates = general ? labels : labels.filter(name => region && regions.get(name) === region);
+		if (!candidates.length) continue;
+		const fields = (match[4] || '').split(',').map(field => field.trim()).filter(Boolean);
+		const option = fields.findIndex(field => /^[\w-]+\s*=/.test(field));
+		const options = option < 0 ? [] : fields.splice(option);
+		if (fields.length === 1 && /^DIRECT$/i.test(fields[0])) fields.pop();
+		const members = new Set(fields);
+		for (const name of candidates) members.add(name);
+		lines[i] = [match[1], ...members, ...options].join(',');
+	}
 }
 
 function mergeLoonNodes(content, converted, base64Data) {
@@ -337,12 +379,19 @@ function mergeLoonNodes(content, converted, base64Data) {
 	const local = !hasSections && !lines.some(line => /^[^#;=]+\s*=\s*[\w-]+\s*,|^[\w+.-]+:\/\//.test(line));
 	const existing = new Set();
 	const names = new Set();
+	const labels = [];
+	for (const line of lines) {
+		if (/^[^#;=]+=\s*(select|url-test|fallback|load-balance)\s*,/i.test(line)) names.add(line.split('=')[0].trim());
+	}
 	let insert = proxy + 1;
 	if (!hasSections || proxy >= 0) {
 		while (insert < lines.length && !section.test(lines[insert])) {
 			const line = lines[insert++];
 			const key = loonNodeKey(line);
-			if (key) existing.add(key);
+			if (key) {
+				existing.add(key);
+				labels.push(line.split('=')[0].trim());
+			}
 			names.add(line.split('=', 1)[0].trim());
 		}
 	}
@@ -352,7 +401,7 @@ function mergeLoonNodes(content, converted, base64Data) {
 		if (!/^[\w+.-]+:\/\//.test(link)) continue;
 		let node;
 		try {
-			if (/^(vless|vmess|trojan):\/\//i.test(link)) node = toLoonXhttpNode(link);
+			if (/^(vless|vmess|trojan):\/\//i.test(link)) node = toLoonStreamNode(link);
 		} catch {
 			// 单条链接解析失败时保留其余节点。
 		}
@@ -368,12 +417,19 @@ function mergeLoonNodes(content, converted, base64Data) {
 		let suffix = 2;
 		while (names.has(name)) name = label + ' ' + suffix++;
 		names.add(name);
+		labels.push(name);
 		additions.push(name + node.slice(label.length));
 	}
-	if (local) return additions.length ? ['[Proxy]', ...additions, ...otherLinks].join('\n') : base64Data;
-	if (!additions.length) return converted;
+	if (local) {
+		if (!additions.length) return base64Data;
+		const fallback = ['[Proxy]', ...additions, ...otherLinks];
+		if (!otherLinks.length) linkLoonGroups(fallback, labels);
+		return fallback.join('\n');
+	}
+	if (!labels.length) return converted;
 	if (hasSections && proxy < 0) lines.push('[Proxy]', ...additions);
 	else lines.splice(insert, 0, ...additions);
+	if (hasSections) linkLoonGroups(lines, labels);
 	return lines.join(converted.includes('\r\n') ? '\r\n' : '\n');
 }
 
@@ -479,8 +535,10 @@ function normalizeHonkLink(link) {
 		return link;
 	}
 	const params = url.searchParams;
+	// Honk accepts DNS discovery or a static ECHConfigList, not a resolver URL.
+	if (/^(?:[^\s+]+[+ ])?https?:\/\//i.test(params.get('ech') || '')) params.set('ech', '1');
 	const transports = ['type', 'network', 'net'].flatMap(key => params.getAll(key)).filter(Boolean);
-	if (!transports.length || !transports.every(value => xhttp.test(value))) return link;
+	if (!transports.length || !transports.every(value => xhttp.test(value))) return url.href;
 	params.set('type', 'xhttp');
 	params.delete('net');
 	params.delete('network');
@@ -501,7 +559,7 @@ function normalizeHonkLink(link) {
 	return url.href;
 }
 
-function toLoonXhttpNode(link) {
+function toLoonStreamNode(link) {
 	let protocol;
 	let server;
 	let port;
@@ -542,14 +600,16 @@ function toLoonXhttpNode(link) {
 		protocol === 'vmess' ? parameters.get('net') : parameters.get('type')
 	) || parameters.get('network') || parameters.get('net') || 'tcp';
 	if (!['vless', 'vmess', 'trojan'].includes(protocol)) return null;
-	if (!['xhttp', 'splithttp'].includes(transport.toLowerCase())) return null;
+	const ws = protocol === 'vless' && transport.toLowerCase() === 'ws';
+	if (!ws && !['xhttp', 'splithttp'].includes(transport.toLowerCase())) return null;
 	if (!server || !Number.isInteger(port) || port < 1 || port > 65535 || !credential) return null;
 
+	if (ws && parameters.get('encryption') && parameters.get('encryption') !== 'none') return null;
 	if (protocol === 'vmess' && vmessConfig.extra) {
 		extras = typeof vmessConfig.extra === 'string'
 			? JSON.parse(vmessConfig.extra)
 			: vmessConfig.extra;
-	} else if (protocol !== 'vmess' && parameters.get('extra')) {
+	} else if (!ws && protocol !== 'vmess' && parameters.get('extra')) {
 		extras = JSON.parse(parameters.get('extra'));
 	}
 
@@ -569,7 +629,7 @@ function toLoonXhttpNode(link) {
 		parameters.get('security') || parameters.get('tls') || 'none'
 	).toLowerCase();
 	const tls = protocol === 'trojan' || ['tls', 'reality'].includes(security);
-	const options = ['transport=xhttp', 'path=' + formatLoonNodeValue(path)];
+	const options = [ws ? 'transport=ws' : 'transport=xhttp', 'path=' + formatLoonNodeValue(path)];
 	if (host) options.push('host=' + formatLoonNodeValue(host));
 
 	const alpn = (parameters.get('alpn') || '')
@@ -596,7 +656,7 @@ function toLoonXhttpNode(link) {
 	) {
 		options.push('skip-cert-verify=true');
 	}
-	options.push('xhttp-mode=' + formatLoonNodeValue(mode));
+	if (!ws) options.push('xhttp-mode=' + formatLoonNodeValue(mode));
 
 	const optionMap = [
 		['uplinkHTTPMethod', 'uplink-method'],
@@ -725,8 +785,8 @@ function toLoonXhttpNode(link) {
 		options.push('udp=true');
 	}
 
-	const label = (name || 'XHTTP-' + server + '-' + port)
-		.replace(/[=,\r\n]/g, '_');
+	const label = name?.replace(/\p{Cf}/gu, '').replace(/[=,\r\n]/g, '_').trim() ||
+		(ws ? 'WS-' : 'XHTTP-') + server + '-' + port;
 	const quotedCredential = formatLoonNodeValue(credential, true);
 	let prefix;
 	if (protocol === 'vless') {
