@@ -236,6 +236,9 @@ export default {
 };
 
 async function ADD(envadd) {
+	// Protect inline XHTTP JSON before the list parser splits on quotes and pipes.
+	envadd = envadd.replace(/([?&]extra=)(\{[^\r\n]*?\})(?=[&#\r\n|]|$)/gi, (_, prefix, json) =>
+		prefix + encodeURIComponent(json).replace(/'/g, '%27'));
 	var addtext = envadd.replace(/[	"'|\r\n]+/g, '\n').replace(/\n+/g, '\n');	// 替换为换行
 	//console.log(addtext);
 	if (addtext.charAt(0) == '\n') addtext = addtext.slice(1);
@@ -374,6 +377,81 @@ function mergeLoonNodes(content, converted, base64Data) {
 	return lines.join(converted.includes('\r\n') ? '\r\n' : '\n');
 }
 
+function honkRange(value, lower, upper) {
+	if (value && typeof value === 'object') {
+		if (!Number.isInteger(value.min) || !Number.isInteger(value.max)) return;
+		value = value.min + '-' + value.max;
+	}
+	const match = /^(\d+)(?:-(\d+))?$/.exec(String(value).trim());
+	if (!match) return;
+	const min = Number(match[1]);
+	const max = Number(match[2] ?? match[1]);
+	if (min >= lower && min <= max && max <= upper) return min === max ? min : min + '-' + max;
+}
+
+function honkDownload(download) {
+	if (!download || !['string', 'number'].includes(typeof download.port)) return;
+	const port = Number(download.port);
+	if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof download.address !== 'string' ||
+		!/^[-\w.]+$/.test(download.address.trim()) || download.security !== 'tls' ||
+		!['xhttp', 'splithttp'].includes(download.network)) return;
+	const result = { address: download.address.trim(), port, network: 'xhttp', security: 'tls' };
+	if (download.alpn != null) result.alpn = ['h2'];
+	const tls = download.tlsSettings;
+	if (tls) {
+		result.tlsSettings = {};
+		if (typeof tls.serverName === 'string') result.tlsSettings.serverName = tls.serverName;
+		if (tls.alpn != null) result.tlsSettings.alpn = ['h2'];
+	}
+	const settings = download.xhttpSettings;
+	if (settings) {
+		result.xhttpSettings = {};
+		for (const key of ['host', 'path']) {
+			if (typeof settings[key] === 'string') result.xhttpSettings[key] = settings[key];
+		}
+	}
+	return result;
+}
+
+// Honk deserializes extra strictly, including nested fields and null values.
+function normalizeHonkExtra(value, mode, security) {
+	try {
+		for (let depth = 0; depth < 3 && typeof value === 'string'; depth++) {
+			const text = value.trim();
+			if (!text) return;
+			value = text.startsWith('%') ? decodeURIComponent(text) : JSON.parse(text);
+		}
+	} catch {
+		return;
+	}
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+	const extra = {};
+	for (const key of ['host', 'path']) {
+		if (typeof value[key] === 'string') extra[key] = value[key];
+	}
+	if (['auto', 'packet-up', 'stream-up', 'stream-one'].includes(value.mode)) extra.mode = value.mode;
+	const headers = new Map();
+	const sourceHeaders = value.headers && typeof value.headers === 'object' && !Array.isArray(value.headers) ? value.headers : {};
+	for (const [name, content] of Object.entries(sourceHeaders)) {
+		if (typeof content !== 'string' || /[\x00-\x1f\x7f]/.test(content)) continue;
+		const key = name.toLowerCase();
+		if (key === 'host') extra.host ??= content;
+		if (/^(host|content-type|content-length|referer|connection|transfer-encoding|keep-alive|proxy-connection|upgrade|te|trailer)$/.test(key)) continue;
+		if (/^[a-z0-9!#$%&'*+.^_|~-]+$/.test(key)) headers.set(key, content);
+	}
+	if (headers.size) extra.headers = Object.fromEntries(headers);
+	for (const [key, min, max] of [['xPaddingBytes', 1, 8192], ['scMaxEachPostBytes', 1, 16777216], ['scMinPostsIntervalMs', 0, 60000]]) {
+		const range = honkRange(value[key], min, max);
+		if (range !== undefined) extra[key] = range;
+	}
+	if ([true, false, 'true', 'false'].includes(value.noGRPCHeader)) extra.noGRPCHeader = String(value.noGRPCHeader) === 'true';
+	if ((mode ?? extra.mode) !== 'stream-one' && security !== 'reality') {
+		const download = honkDownload(value.downloadSettings);
+		if (download) extra.downloadSettings = download;
+	}
+	return Object.keys(extra).length ? extra : undefined;
+}
+
 function normalizeHonkLink(link) {
 	if (!/^(vless|trojan|vmess):\/\//i.test(link)) return link;
 	const xhttp = /^(xhttp|splithttp)$/i;
@@ -388,7 +466,7 @@ function normalizeHonkLink(link) {
 		if (!xhttp.test(config?.net)) return link;
 		config.net = 'xhttp';
 		if (config.alpn != null) config.alpn = 'h2';
-		if (config.extra === '') delete config.extra;
+		config.extra = normalizeHonkExtra(config.extra, config.mode ?? config.type, config.tls);
 		const bytes = new TextEncoder().encode(JSON.stringify(config));
 		const encoded = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''));
 		return 'vmess://' + encoded + link.slice(8 + payload.length);
@@ -411,7 +489,13 @@ function normalizeHonkLink(link) {
 	for (const key of ['remarks', 'ps', 'name', 'group', 'tag', 'tfo', 'delay']) {
 		params.delete(key);
 	}
-	for (const key of ['extra', 'service_name', 'obfs', 'seed', 'quicKey', 'authority']) {
+	const extras = params.getAll('extra');
+	params.delete('extra');
+	for (const raw of extras) {
+		const extra = normalizeHonkExtra(raw, params.get('mode'), params.get('security'));
+		if (extra) params.append('extra', JSON.stringify(extra));
+	}
+	for (const key of ['service_name', 'obfs', 'seed', 'quicKey', 'authority']) {
 		if (params.getAll(key).every(value => value === '')) params.delete(key);
 	}
 	return url.href;
