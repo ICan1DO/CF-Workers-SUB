@@ -130,7 +130,7 @@ export default {
 
 			const 订阅链接数组 = [...new Set(urls)].filter(item => item?.trim?.()); // 去重
 			if (订阅链接数组.length > 0) {
-				const 请求订阅响应内容 = await getSUB(订阅链接数组, request, 追加UA, userAgentHeader);
+				const 请求订阅响应内容 = await getSUB(订阅链接数组, request, 追加UA, userAgentHeader, 订阅格式 === 'honk');
 				req_data += 请求订阅响应内容[0].join('\n');
 				订阅转换URL += "|" + 请求订阅响应内容[1];
 				if (['base64', 'honk'].includes(订阅格式) && !isInternalRequest && 请求订阅响应内容[1].includes('://')) {
@@ -159,7 +159,9 @@ export default {
 			const uniqueLines = new Set(text.split('\n'));
 			const result = [...uniqueLines].join('\n');
 			if (订阅格式 === 'honk') {
-				const nodes = [...new Set(result.split(/\r?\n/).map(line => line.trim().replace(/^\uFEFF/, '')).filter(line => /^[a-z][a-z0-9+.-]*:\/\//i.test(line)))];
+				const links = result.split(/\r?\n/).map(line => line.trim())
+					.filter(line => /^[a-z][a-z0-9+.-]*:\/\//i.test(line));
+				const nodes = [...new Set(links.map(normalizeHonkLink))];
 				return new Response(nodes.join('\n'), {
 					status: nodes.length ? 200 : 502,
 					headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Profile-Update-Interval': String(SUBUpdateTime), 'Cache-Control': 'private, no-store' },
@@ -370,6 +372,49 @@ function mergeLoonNodes(content, converted, base64Data) {
 	if (hasSections && proxy < 0) lines.push('[Proxy]', ...additions);
 	else lines.splice(insert, 0, ...additions);
 	return lines.join(converted.includes('\r\n') ? '\r\n' : '\n');
+}
+
+function normalizeHonkLink(link) {
+	if (!/^(vless|trojan|vmess):\/\//i.test(link)) return link;
+	const xhttp = /^(xhttp|splithttp)$/i;
+	if (/^vmess:\/\//i.test(link) && !link.split(/[?#]/, 1)[0].includes('@')) {
+		const payload = link.slice(8).split(/[?#]/, 1)[0];
+		let config;
+		try {
+			config = JSON.parse(base64Decode(payload));
+		} catch {
+			return link;
+		}
+		if (!xhttp.test(config?.net)) return link;
+		config.net = 'xhttp';
+		if (config.alpn != null) config.alpn = 'h2';
+		if (config.extra === '') delete config.extra;
+		const bytes = new TextEncoder().encode(JSON.stringify(config));
+		const encoded = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''));
+		return 'vmess://' + encoded + link.slice(8 + payload.length);
+	}
+
+	let url;
+	try {
+		url = new URL(link);
+	} catch {
+		return link;
+	}
+	const params = url.searchParams;
+	const transports = ['type', 'network', 'net'].flatMap(key => params.getAll(key)).filter(Boolean);
+	if (!transports.length || !transports.every(value => xhttp.test(value))) return link;
+	params.set('type', 'xhttp');
+	params.delete('net');
+	params.delete('network');
+	if (params.has('alpn')) params.set('alpn', 'h2');
+	// Honk rejects exporter metadata even when the value is empty.
+	for (const key of ['remarks', 'ps', 'name', 'group', 'tag', 'tfo', 'delay']) {
+		params.delete(key);
+	}
+	for (const key of ['extra', 'service_name', 'obfs', 'seed', 'quicKey', 'authority']) {
+		if (params.getAll(key).every(value => value === '')) params.delete(key);
+	}
+	return url.href;
 }
 
 function toLoonXhttpNode(link) {
@@ -714,7 +759,7 @@ async function proxyURL(proxyURL, url) {
 	return newResponse;
 }
 
-async function getSUB(api, request, 追加UA, userAgentHeader) {
+async function getSUB(api, request, 追加UA, userAgentHeader, isHonk) {
 	if (!api || api.length === 0) {
 		return [];
 	} else api = [...new Set(api)]; // 去重
@@ -785,7 +830,7 @@ async function getSUB(api, request, 追加UA, userAgentHeader) {
 		clearTimeout(timeout); // 清除定时器
 	}
 
-	const 订阅内容 = await ADD(newapi + 异常订阅); // 将处理后的内容转换为数组
+	const 订阅内容 = await ADD(isHonk ? newapi : newapi + 异常订阅);
 	// 返回处理后的结果
 	return [订阅内容, 订阅转换URLs];
 }
